@@ -40,6 +40,12 @@ The readings are redrawn in the console only when it is an interactive terminal 
 
 If the boiler stops answering for 60 seconds, or the serial port disappears, the sensors are marked unavailable in HA instead of keeping their last values. If the MQTT connection drops 15 times within 30 minutes, or stays down for 5 minutes, the script exits so systemd can restart it. Failed reconnection attempts are logged.
 
+The runtime stats (gas meters, hours, burner starts) are only accepted when two back-to-back reads agree (equal, or a counter a few steps ahead), and a counter that steps back or jumps further than the boiler could burn is held at its last value until the new value is read three times in a row. The responses carry no checksum, so this keeps a garbled read from showing up in HA as a meter reset.
+
+# Tests
+
+`python3 -m unittest discover -s tests`
+
 For 24x7 runnning and launching automatically after booting I created a new `systemd` service and rely on `screen` to handle persistent sessions that I can attach to if needed.
 
 `/etc/systemd/system/intergas-boiler.service`

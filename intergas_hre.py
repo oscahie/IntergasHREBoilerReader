@@ -360,18 +360,13 @@ def getFloat(msb, lsb):
     word = convert_to_signed_word(msb, lsb)
     return float(word) / 100.0
 
-def getFloat24(b1, b2, b3):
-    value = (b1 << 16) | (b2 << 8) | b3
-    if value & 0x800000:
-        value -= 0x1000000
-    return float(value) / 100.0
-
-def getFloat32(b1, b2, b3, b4):
-    value = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
-    if value & 0x80000000:
-        value -= 0x100000000
-    return float(value) / 100.0
-
+def get_uint(*msb_first):
+    """Unsigned integer from bytes given most significant first. Counters never go negative, so a set top bit
+    is part of the value, not a sign."""
+    value = 0
+    for b in msb_first:
+        value = (value << 8) | b
+    return value
 
 def getTemp(msb, lsb):
     word = convert_to_signed_word(msb, lsb)
@@ -383,13 +378,6 @@ def getTemp(msb, lsb):
 def getInt(msb, lsb):
     word = convert_to_signed_word(msb, lsb)
     return int(word)
-
-def getInt24(b1, b2, b3):
-    value = (b1 << 16) | (b2 << 8) | b3
-    # Handle sign bit (if b1's MSB is 1)
-    if value & 0x800000:
-        value -= 0x1000000
-    return value
 
 def get_bool(data, bit):
     return bool(data & (1 << bit))
@@ -544,18 +532,18 @@ def parse_status_extra_response(s):
     }
 
 def parse_stats_response(s):
-    line_power_connected_hours = getInt24(s[30], s[1], s[0])
-    line_power_connected_count = getInt(s[3], s[2])
-    heating_hours = getInt(s[5], s[4])
-    hot_water_hours = getInt(s[7], s[6])
-    burner_start_count_heating = getInt24(s[31], s[9], s[8])
-    ignition_failed = getInt(s[11], s[10])
-    flame_lost = getInt(s[13], s[12])
-    reset_count = getInt(s[15], s[14])
-    gas_meter_heating = getFloat32(s[19], s[18], s[17], s[16]) / 100    # m3
-    gas_meter_hot_water = getFloat32(s[23], s[22], s[21], s[20]) / 100  # m3
-    water_meter = getFloat24(s[28], s[25], s[24]) / 100                 # m3?
-    burner_start_count_hot_water = getInt24(s[29], s[27], s[26])
+    line_power_connected_hours = get_uint(s[30], s[1], s[0])
+    line_power_connected_count = get_uint(s[3], s[2])
+    heating_hours = get_uint(s[5], s[4])
+    hot_water_hours = get_uint(s[7], s[6])
+    burner_start_count_heating = get_uint(s[31], s[9], s[8])
+    ignition_failed = get_uint(s[11], s[10])
+    flame_lost = get_uint(s[13], s[12])
+    reset_count = get_uint(s[15], s[14])
+    gas_meter_heating = get_uint(s[19], s[18], s[17], s[16]) / 10000     # m3
+    gas_meter_hot_water = get_uint(s[23], s[22], s[21], s[20]) / 10000   # m3
+    water_meter = get_uint(s[28], s[25], s[24]) / 10000                  # m3?
+    burner_start_count_hot_water = get_uint(s[29], s[27], s[26])
 
     return {
         'line_power_connected_hours': line_power_connected_hours,
@@ -632,6 +620,74 @@ def query(ser, command):
     ser.write(command)
     return ser.read(32)
 
+# Largest change between two back-to-back HN reads that still counts as the same reading. The gas counters
+# advance in 0.1 L steps, a few per second at full power, so two reads ~0.1 s apart can legitimately differ a
+# little; a torn read is off by 256 steps (0.0256 m3) or more.
+STATS_READ_TOLERANCE = {'gas_meter_heating': 0.005, 'gas_meter_hot_water': 0.005, 'water_meter': 0.005}
+
+def stats_consistent(first, second):
+    """True when two decoded HN reads agree: every counter equal, or moved forward by no more than its tolerance"""
+    for key in MONOTONIC_COUNTERS:
+        step = second[key] - first[key]
+        if step < 0 or step > STATS_READ_TOLERANCE.get(key, 1):
+            return False
+    return True
+
+def query_stats(ser, attempts=4):
+    """Read HN until two consecutive responses agree, and return the later one decoded, or None.
+
+    The responses carry no checksum, and the boiler can send a multi-byte counter while it is incrementing it,
+    so a single read can mix old and new bytes (e.g. 7.4751 -> 7.4496 m3 for one read). Two agreeing reads in
+    a row rule that out."""
+    previous = None
+    for _ in range(attempts):
+        data = query(ser, b'HN\r')
+        if len(data) != 32:
+            previous = None
+            continue
+        stats = parse_stats_response(data)
+        if previous is not None:
+            if stats_consistent(previous[1], stats):
+                return stats
+            logger.debug(f"HN responses disagree: {previous[0].hex()} vs {data.hex()}")
+        previous = (data, stats)
+    return None
+
+# Counters from HN that HA stores as total_increasing: a decrease is taken as a meter reset and corrupts the
+# long-term statistics, so a decrease, or a jump larger than the boiler could burn between two reads, is held
+# back until the same value has been read COUNTER_CONFIRM_READS times in a row.
+MONOTONIC_COUNTERS = ('gas_meter_heating', 'gas_meter_hot_water', 'water_meter', 'heating_hours', 'hot_water_hours',
+                      'line_power_connected_hours', 'line_power_connected_count', 'burner_start_count_heating',
+                      'burner_start_count_hot_water', 'ignition_failed', 'flame_lost', 'reset_count')
+COUNTER_MAX_STEP = {'gas_meter_heating': 1.0, 'gas_meter_hot_water': 1.0}   # m3 between two HN reads (~4 m3/h at full power)
+COUNTER_CONFIRM_READS = 3
+
+class CounterGuard:
+    """Keeps published counters from stepping back or jumping on a bad read, while still following a real reset"""
+    def __init__(self):
+        self.accepted = {}
+        self.pending = {}
+
+    def filter(self, stats):
+        out = dict(stats)
+        for key in MONOTONIC_COUNTERS:
+            if key not in stats:
+                continue
+            new, last = stats[key], self.accepted.get(key)
+            if last is not None and (new < last or new - last > COUNTER_MAX_STEP.get(key, math.inf)):
+                value, seen = self.pending.get(key, (None, 0))
+                seen = seen + 1 if value == new else 1
+                if seen < COUNTER_CONFIRM_READS:
+                    if seen == 1:
+                        logger.warning(f"Holding {key} at {last}: read {new}")
+                    self.pending[key] = (new, seen)
+                    out[key] = last
+                    continue
+                logger.warning(f"Accepting {key} = {new} after {seen} identical reads (was {last})")
+            self.pending.pop(key, None)
+            self.accepted[key] = new
+        return out
+
 def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
     mqtt_handler = MQTTHandler(mqtt_user, mqtt_password)
     mqtt_handler.connect()
@@ -641,6 +697,7 @@ def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
     parsed_status_extra_data = {}
     parsed_stats_data = {}
     parsed_settings_data = {}
+    counter_guard = CounterGuard()
     last_good_read = time.time()
 
     while True:  # outer serial reconnection loop
@@ -678,11 +735,12 @@ def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
                     current_time = time.time()
                     if current_time - last_stats_time >= 60:
                         last_stats_time = current_time
-                        data = query(ser, b'HN\r')
-                        if len(data) == 32:
-                            parsed_stats_data = parse_stats_response(data)
+                        stats = query_stats(ser)
+                        if stats is not None:
+                            parsed_stats_data = counter_guard.filter(stats)
                         else:
-                            logger.error(f"Unexpected stats response received: {len(data)} bytes")
+                            logger.error("No consistent stats response received, retrying in 10 seconds")
+                            last_stats_time = current_time - 50
 
                     # Retrieve settings at startup and every 15 minutes, retrying on the next loop if the read fails
                     if current_time - last_settings_time >= SETTINGS_INTERVAL:
