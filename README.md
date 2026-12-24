@@ -12,7 +12,7 @@ Features:
 
 # Dependencies
 ```
-pip3 install pyserial paho-mqtt
+pip3 install -r requirements.txt
 ```
 Note: Requires Python 3.9 or later.
 
@@ -32,9 +32,26 @@ With the VCC jumper set to 5v. Do NOT connect the VCC wire however or the boiler
 
 I run this on a Raspberry Pi 2B permanently mounted near the Intergas boiler.
 
-Edit the MQTT details, host, port and client ID in the python script, and preferably create a new dedicated user in HA for this. Then find out the associated serial port for the USB device and run it, e.g.:
+Preferably create a new dedicated user in HA for the MQTT connection. Then find out the associated serial port for the USB device and run it, e.g.:
 
-`python3 intergas_hre.py --mqtt-user <user> --mqtt-password <password> --port /dev/ttyUSB0`
+`python3 intergas_hre.py --port /dev/ttyUSB0 --mqtt-user <user> --mqtt-password-file ~/.intergas_mqtt_password`
+
+Every option can also be given as an environment variable, which is the best way to keep the password out of `ps` and out of the unit file:
+
+Option | Environment variable | Default
+-------|----------------------|--------
+`--port` | `INTERGAS_SERIAL_PORT` | (required)
+`--mqtt-host` | `INTERGAS_MQTT_HOST` | `homeassistant.local`
+`--mqtt-port` | `INTERGAS_MQTT_PORT` | 1883, or 8883 with TLS
+`--mqtt-user` | `INTERGAS_MQTT_USER` | anonymous
+`--mqtt-password` | `INTERGAS_MQTT_PASSWORD` |
+`--mqtt-password-file` | `INTERGAS_MQTT_PASSWORD_FILE` |
+`--mqtt-client-id` | `INTERGAS_MQTT_CLIENT_ID` | `intergas_boiler`
+`--mqtt-tls` | `INTERGAS_MQTT_TLS=1` | off
+`--mqtt-ca-cert` | `INTERGAS_MQTT_CA_CERT` | system CA store
+`--discovery-prefix` | `INTERGAS_DISCOVERY_PREFIX` | `homeassistant`
+`--device-model` | `INTERGAS_DEVICE_MODEL` | `Kombi Kompakt HRE 36/30`
+`--log-dir` | `INTERGAS_LOG_DIR` | systemd's `LogsDirectory`, else the current directory
 
 The readings are redrawn in the console only when it is an interactive terminal (e.g. inside `screen`), so they don't flood the systemd journal. Add `--log-data` to also log every reading to `log_data.txt` and every MQTT publish to `log_mqtt.txt`; both are off by default because they write a lot to the SD card.
 
@@ -48,6 +65,14 @@ The script supports the systemd watchdog: with `Type=notify` and `WatchdogSec=` 
 
 For 24x7 running and launching automatically after booting, create a `systemd` service. Use the adapter's `/dev/serial/by-id/...` path rather than `/dev/ttyUSB0`, which can change to `ttyUSB1` if the adapter re-enumerates. Follow the output with `journalctl -fu intergas-boiler`, or stop the service and run the script by hand in a terminal to see the live readings.
 
+`/etc/intergas-boiler.env` (owned by root with `chmod 600`; systemd reads it before dropping privileges):
+
+```
+INTERGAS_SERIAL_PORT=/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_<serial>-if00-port0
+INTERGAS_MQTT_USER=<user>
+INTERGAS_MQTT_PASSWORD=<password>
+```
+
 `/etc/systemd/system/intergas-boiler.service`
 
 ```
@@ -59,12 +84,17 @@ StartLimitIntervalSec=0
 
 [Service]
 User=pi
+SupplementaryGroups=dialout
+EnvironmentFile=/etc/intergas-boiler.env
 WorkingDirectory=/home/pi/IntergasHREBoilerReader
 Type=notify
-ExecStart=/usr/bin/python3 /home/pi/IntergasHREBoilerReader/intergas_hre.py --mqtt-user <user> --mqtt-password <password> --port /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_<serial>-if00-port0
+ExecStart=/usr/bin/python3 /home/pi/IntergasHREBoilerReader/intergas_hre.py
 WatchdogSec=90
 Restart=always
 RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

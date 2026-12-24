@@ -13,7 +13,7 @@ import paho.mqtt.client as mqtt
 from struct import *
 from logging.handlers import RotatingFileHandler
 
-# MQTT Settings
+# MQTT Settings (defaults; each can be overridden with a command line option or an INTERGAS_* environment variable)
 MQTT_BROKER = "homeassistant.local"
 MQTT_PORT = 1883
 MQTT_CLIENT_ID = "intergas_boiler"
@@ -234,14 +234,17 @@ for setting_id, name, unit in BOILER_SETTINGS + [(i, n, u) for _, i, n, u in BOI
             SENSORS[setting_id]["entity_category"] = "diagnostic"
 
 class MQTTHandler:
-    def __init__(self, mqtt_user, mqtt_password):
+    def __init__(self, mqtt_user, mqtt_password, tls=False, ca_cert=None):
         logger.info("Initializing MQTT client...")
         self.client = mqtt.Client(
             client_id=MQTT_CLIENT_ID,
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             reconnect_on_failure=True
         )
-        self.client.username_pw_set(mqtt_user, mqtt_password)
+        if mqtt_user:
+            self.client.username_pw_set(mqtt_user, mqtt_password)
+        if tls:
+            self.client.tls_set(ca_certs=ca_cert)   # system CA store when ca_cert is None
         self.client.on_connect = self.on_connect
         self.client.on_disconnect = self.on_disconnect
         self.client.on_connect_fail = self.on_connect_fail
@@ -861,10 +864,10 @@ def get_packet(mqtt_handler, port, show_readings, log_data):
 def handle_stop_signal(signum, frame):
     raise SystemExit(0)
 
-def make_general_logger():
+def make_general_logger(log_dir):
     formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
-    log_file = RotatingFileHandler(LOG_FILE, maxBytes=10000000, backupCount=2)
+    log_file = RotatingFileHandler(os.path.join(log_dir, LOG_FILE), maxBytes=10000000, backupCount=2)
     log_file.setFormatter(formatter)
 
     console_handler = logging.StreamHandler()
@@ -878,9 +881,9 @@ def make_general_logger():
 
     return logger
 
-def make_mqtt_logger():
+def make_mqtt_logger(log_dir):
     formatter = logging.Formatter('%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-    log_file = RotatingFileHandler(LOG_FILE_MQTT, maxBytes=10000000, backupCount=1)
+    log_file = RotatingFileHandler(os.path.join(log_dir, LOG_FILE_MQTT), maxBytes=10000000, backupCount=1)
     log_file.setFormatter(formatter)
 
     logger = logging.getLogger("mqtt_logger")
@@ -889,9 +892,9 @@ def make_mqtt_logger():
 
     return logger
 
-def make_data_logger():
+def make_data_logger(log_dir):
     formatter = logging.Formatter('%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-    log_file = RotatingFileHandler(LOG_FILE_DATA, maxBytes=10000000, backupCount=1)
+    log_file = RotatingFileHandler(os.path.join(log_dir, LOG_FILE_DATA), maxBytes=10000000, backupCount=1)
     log_file.setFormatter(formatter)
 
     logger = logging.getLogger("data_logger")
@@ -900,23 +903,57 @@ def make_data_logger():
 
     return logger
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Intergas boiler reader')
-    parser.add_argument('--mqtt-user', required=True, help='MQTT username')
-    parser.add_argument('--mqtt-password', required=True, help='MQTT password')
-    parser.add_argument('--port', required=True, help='Serial port')
-    parser.add_argument('--log-data', action='store_true', help=f'Log every reading to {LOG_FILE_DATA} and every MQTT publish to {LOG_FILE_MQTT} (heavy SD card writes)')
-    args = parser.parse_args()
+def env(name, default=None):
+    return os.environ.get(f"INTERGAS_{name}", default)
 
-    logger = make_general_logger()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Intergas boiler reader',
+        epilog='Every option can also be set with the INTERGAS_* environment variable named in its help, '
+               'e.g. from a systemd EnvironmentFile, so the password stays out of the command line.')
+    parser.add_argument('--port', default=env('SERIAL_PORT'), help='Serial port (INTERGAS_SERIAL_PORT)')
+    parser.add_argument('--mqtt-host', default=env('MQTT_HOST', MQTT_BROKER), help=f'MQTT broker (INTERGAS_MQTT_HOST, default {MQTT_BROKER})')
+    parser.add_argument('--mqtt-port', type=int, default=env('MQTT_PORT'), help='MQTT port (INTERGAS_MQTT_PORT, default 1883, or 8883 with TLS)')
+    parser.add_argument('--mqtt-user', default=env('MQTT_USER'), help='MQTT username (INTERGAS_MQTT_USER); anonymous if omitted')
+    parser.add_argument('--mqtt-password', default=env('MQTT_PASSWORD'), help='MQTT password (INTERGAS_MQTT_PASSWORD); visible in ps when given here')
+    parser.add_argument('--mqtt-password-file', default=env('MQTT_PASSWORD_FILE'), help='Read the MQTT password from this file (INTERGAS_MQTT_PASSWORD_FILE)')
+    parser.add_argument('--mqtt-client-id', default=env('MQTT_CLIENT_ID', MQTT_CLIENT_ID), help=f'MQTT client ID (INTERGAS_MQTT_CLIENT_ID, default {MQTT_CLIENT_ID})')
+    parser.add_argument('--mqtt-tls', action='store_true', default=env('MQTT_TLS', '').lower() in ('1', 'true', 'yes'), help='Connect with TLS (INTERGAS_MQTT_TLS=1)')
+    parser.add_argument('--mqtt-ca-cert', default=env('MQTT_CA_CERT'), help='CA certificate for TLS (INTERGAS_MQTT_CA_CERT); system store if omitted')
+    parser.add_argument('--discovery-prefix', default=env('DISCOVERY_PREFIX', MQTT_DISCOVERY_PREFIX), help=f'HA discovery prefix (INTERGAS_DISCOVERY_PREFIX, default {MQTT_DISCOVERY_PREFIX})')
+    parser.add_argument('--device-model', default=env('DEVICE_MODEL', DEVICE_MODEL), help=f'Boiler model shown in HA (INTERGAS_DEVICE_MODEL, default {DEVICE_MODEL})')
+    # LOGS_DIRECTORY is set by systemd's LogsDirectory=
+    parser.add_argument('--log-dir', default=env('LOG_DIR', os.environ.get('LOGS_DIRECTORY', '.')), help='Directory for the log files (INTERGAS_LOG_DIR, default the current directory)')
+    parser.add_argument('--log-data', action='store_true', help=f'Log every reading to {LOG_FILE_DATA} and every MQTT publish to {LOG_FILE_MQTT} (heavy SD card writes)')
+    args = parser.parse_args(argv)
+
+    if not args.port:
+        parser.error('--port or INTERGAS_SERIAL_PORT is required')
+    if args.mqtt_password_file:
+        with open(args.mqtt_password_file) as f:
+            args.mqtt_password = f.read().strip()
+    args.mqtt_port = int(args.mqtt_port) if args.mqtt_port else (8883 if args.mqtt_tls else 1883)
+    return args
+
+if __name__ == '__main__':
+    args = parse_args()
+    MQTT_BROKER = args.mqtt_host
+    MQTT_PORT = args.mqtt_port
+    MQTT_CLIENT_ID = args.mqtt_client_id
+    MQTT_DISCOVERY_PREFIX = args.discovery_prefix
+    DEVICE_MODEL = args.device_model
+
+    logger = make_general_logger(args.log_dir)
+    if any(a == '--mqtt-password' or a.startswith('--mqtt-password=') for a in sys.argv[1:]):
+        logger.warning("The MQTT password on the command line is visible to every user in ps; prefer INTERGAS_MQTT_PASSWORD or --mqtt-password-file")
     # Both logs write every few seconds, so they stay off unless asked for to spare the SD card
-    mqtt_logger = make_mqtt_logger() if args.log_data else None
-    data_logger = make_data_logger() if args.log_data else None
+    mqtt_logger = make_mqtt_logger(args.log_dir) if args.log_data else None
+    data_logger = make_data_logger(args.log_dir) if args.log_data else None
 
     signal.signal(signal.SIGTERM, handle_stop_signal)
     signal.signal(signal.SIGHUP, handle_stop_signal)   # screen -X quit sends SIGHUP
 
-    mqtt_handler = MQTTHandler(args.mqtt_user, args.mqtt_password)
+    mqtt_handler = MQTTHandler(args.mqtt_user, args.mqtt_password, args.mqtt_tls, args.mqtt_ca_cert)
     mqtt_handler.connect()
     try:
         # Only redraw the readings on an interactive terminal; under systemd stdout goes to the journal
