@@ -35,6 +35,18 @@ MQTT_MAX_DISCONNECTS = 15       # exit (and let systemd restart us) after this m
 MQTT_DISCONNECT_WINDOW = 1800   # ...within this many seconds
 MQTT_MAX_OFFLINE = 300          # exit (and let systemd restart us) after this many seconds without a broker connection
 SETTINGS_INTERVAL = 900         # seconds between reads of the boiler settings (V?)
+# Fast-moving measurements are republished early only when they move at least this much; smaller changes still go
+# out after PUBLISH_MAX_AGE seconds. This cuts the HA recorder writes several times without hiding real changes.
+PUBLISH_DEADBAND = {
+    "flow_temp": 0.2,
+    "return_temp": 0.2,
+    "hot_water_temp": 0.2,
+    "fan_speed": 100,
+    "ionisation_current": 0.2,
+    "tap_flow": 0.2,
+    "pump_speed": 5,
+}
+PUBLISH_MAX_AGE = 60
 SERIAL_REOPEN_AFTER = 5         # close and reopen the serial port after this many failed status reads in a row
 SERIAL_MAX_DEAD = 600           # exit (and let systemd restart us) after this many seconds without a valid status read
 MAX_UNEXPECTED_ERRORS = 3       # exit after this many unexpected errors in a row, so a bug doesn't loop silently
@@ -235,13 +247,14 @@ class MQTTHandler:
         self.client.on_connect_fail = self.on_connect_fail
         self.client.will_set(f"{MQTT_BASE_TOPIC}/status", "offline", retain=True)
         self.client.reconnect_delay_set(min_delay=1, max_delay=300)
+        self.client.max_queued_messages_set(200)    # never let the outgoing queue grow without bound
+        self.client.on_message = self.on_message
         # self.client.enable_logger(logger)
 
-        self.setup_done = False
         self.available = False
         self.disconnect_times = []
         self.disconnected_since = None
-        self.cached_sensor_values = {}  # Cache last published values to avoid sending out unnecessary messages to mqtt
+        self.cached_sensor_values = {}  # sensor_id -> (value, payload, monotonic time) last published
 
     def connect(self):
         try:
@@ -258,13 +271,20 @@ class MQTTHandler:
             # Clear cached values on reconnect to force republishing sensor states
             self.cached_sensor_values = {}
 
-            if not self.setup_done:
-                self.setup_discovery()
-                self.setup_done = True
-
+            # Republish discovery on every connect and whenever HA comes back online, so the entities return even
+            # if the broker lost its retained messages
+            self.client.subscribe(f"{MQTT_DISCOVERY_PREFIX}/status")
+            self.setup_discovery()
             self.publish_availability()
         else:
             logger.error(f"Connection to MQTT broker failed with result code {rc}")
+
+    def on_message(self, client, userdata, message):
+        if message.topic == f"{MQTT_DISCOVERY_PREFIX}/status" and message.payload == b"online":
+            logger.info("Home Assistant came online, republishing discovery and states")
+            self.cached_sensor_values = {}
+            self.setup_discovery()
+            self.publish_availability()
 
     def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         logger.info(f"Disconnected from MQTT broker: {reason_code}")
@@ -334,8 +354,26 @@ class MQTTHandler:
                 retain=True
             )
 
+    def should_publish(self, sensor_id, value, payload, now):
+        last = self.cached_sensor_values.get(sensor_id)
+        if last is None:
+            return True
+        last_value, last_payload, last_time = last
+        if payload == last_payload:
+            return False
+        deadband = PUBLISH_DEADBAND.get(sensor_id)
+        if deadband is None or not isinstance(value, (int, float)) or not isinstance(last_value, (int, float)) \
+                or isinstance(value, bool) or math.isnan(value) or math.isnan(last_value):
+            return True
+        if (value == 0) != (last_value == 0):   # burner, pump and tap starting or stopping go out immediately
+            return True
+        return abs(value - last_value) >= deadband or now - last_time >= PUBLISH_MAX_AGE
+
     def publish_data(self, data):
-        """Publish boiler data to MQTT topics only when values change"""
+        """Publish boiler data to MQTT topics when values change"""
+        if not self.client.is_connected():
+            return  # on_connect clears the cache, so everything is republished after reconnecting
+        now = time.monotonic()
         for sensor_id in SENSORS.keys():
             if sensor_id not in data:
                 logger.error(f"Missing data for sensor '{sensor_id}'")
@@ -345,23 +383,20 @@ class MQTTHandler:
             topic = f"{MQTT_BASE_TOPIC}/{sensor_id}/state"
 
             # HA's MQTT sensor treats the payload "None" as unknown; "nan" would be rejected by numeric sensors
-            current_state = "None" if isinstance(value, float) and math.isnan(value) else str(value)
-            if sensor_id not in self.cached_sensor_values or current_state != self.cached_sensor_values[sensor_id]:
-                try:
-                    result = self.client.publish(
-                        topic,
-                        current_state,
-                        qos=1,
-                        retain=True
-                    )
-
-                    if result.rc == mqtt.MQTT_ERR_SUCCESS:
-                        self.cached_sensor_values[sensor_id] = current_state
-                        mqtt_logger.debug(f"{topic}: {current_state}")
-                    else:
-                        logger.error(f"Failed to publish to {topic}: {result.rc}")
-                except Exception as e:
-                    logger.error(f"Error publishing to {topic}: {str(e)}")  # bad payload, etc
+            payload = "None" if isinstance(value, float) and math.isnan(value) else str(value)
+            if not self.should_publish(sensor_id, value, payload, now):
+                continue
+            try:
+                # QoS 0 is enough for states: they are retained, and everything is republished after a reconnect
+                result = self.client.publish(topic, payload, qos=0, retain=True)
+                if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                    self.cached_sensor_values[sensor_id] = (value, payload, now)
+                    if mqtt_logger:
+                        mqtt_logger.debug(f"{topic}: {payload}")
+                else:
+                    logger.error(f"Failed to publish to {topic}: {result.rc}")
+            except Exception as e:
+                logger.error(f"Error publishing to {topic}: {str(e)}")  # bad payload, etc
 
 ## Data parsing
 
@@ -870,12 +905,13 @@ if __name__ == '__main__':
     parser.add_argument('--mqtt-user', required=True, help='MQTT username')
     parser.add_argument('--mqtt-password', required=True, help='MQTT password')
     parser.add_argument('--port', required=True, help='Serial port')
-    parser.add_argument('--log-data', action='store_true', help=f'Log every reading to {LOG_FILE_DATA} (heavy SD card writes)')
+    parser.add_argument('--log-data', action='store_true', help=f'Log every reading to {LOG_FILE_DATA} and every MQTT publish to {LOG_FILE_MQTT} (heavy SD card writes)')
     args = parser.parse_args()
 
     logger = make_general_logger()
-    mqtt_logger = make_mqtt_logger()
-    data_logger = make_data_logger()
+    # Both logs write every few seconds, so they stay off unless asked for to spare the SD card
+    mqtt_logger = make_mqtt_logger() if args.log_data else None
+    data_logger = make_data_logger() if args.log_data else None
 
     signal.signal(signal.SIGTERM, handle_stop_signal)
     signal.signal(signal.SIGHUP, handle_stop_signal)   # screen -X quit sends SIGHUP

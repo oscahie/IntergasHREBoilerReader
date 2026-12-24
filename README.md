@@ -36,7 +36,9 @@ Edit the MQTT details, host, port and client ID in the python script, and prefer
 
 `python3 intergas_hre.py --mqtt-user <user> --mqtt-password <password> --port /dev/ttyUSB0`
 
-The readings are redrawn in the console only when it is an interactive terminal (e.g. inside `screen`), so they don't flood the systemd journal. Add `--log-data` to also log every reading to `log_data.txt`; it is off by default because it writes a lot to the SD card.
+The readings are redrawn in the console only when it is an interactive terminal (e.g. inside `screen`), so they don't flood the systemd journal. Add `--log-data` to also log every reading to `log_data.txt` and every MQTT publish to `log_mqtt.txt`; both are off by default because they write a lot to the SD card.
+
+To keep the HA database small, fast-moving readings (temperatures, fan and pump speed, ionisation current, tap flow) are republished right away only when they change by more than a small step, or when they start or stop; smaller changes are sent at most a minute later. Discovery is republished whenever HA restarts (`homeassistant/status` goes `online`) or the broker connection is re-established.
 
 If the boiler stops answering for 60 seconds, or the serial port disappears, the sensors are marked unavailable in HA instead of keeping their last values. After 5 failed reads in a row the serial port is closed and reopened, and if there is still no valid response after 10 minutes the script exits so systemd can restart it. If the MQTT connection drops 15 times within 30 minutes, or stays down for 5 minutes, the script also exits. Failed reconnection attempts are logged. On a clean stop (SIGTERM, Ctrl+C) the boiler is marked offline in HA right away.
 
