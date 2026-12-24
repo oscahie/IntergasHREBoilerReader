@@ -1,0 +1,2 @@
+pyserial>=3.4
+paho-mqtt>=2.0,<3
