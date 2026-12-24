@@ -84,7 +84,7 @@ SENSORS = {
     },
     "pump_speed": {
         "name": "Pump Speed",
-        "device_class": "power_factor",
+        "device_class": None,
         "unit_of_measurement": "%",
         "state_class": "measurement",
         "suggested_display_precision": 0,
@@ -142,14 +142,14 @@ SENSORS = {
     },
     "heating_hours": {
         "name": "Heating Hours",
-        "device_class": None,
+        "device_class": "duration",
         "unit_of_measurement": "h",
         "state_class": "total_increasing",
         "icon": "mdi:clock"
     },
     "hot_water_hours": {
         "name": "Hot Water Hours",
-        "device_class": None,
+        "device_class": "duration",
         "unit_of_measurement": "h",
         "state_class": "total_increasing",
         "icon": "mdi:clock"
@@ -169,6 +169,46 @@ SENSORS = {
         "icon": "mdi:gas-burner"
     }
 }
+
+# Entities added later get a prefixed unique_id so they can't clash with other MQTT devices in HA. The original
+# ones above keep their bare unique_ids: changing them would orphan their history and Energy statistics.
+def add_entity(sensor_id, name, component="sensor", diagnostic=False, enabled=True, **config):
+    config.update({"name": name, "component": component, "unique_id": f"{DEVICE_ID}_{sensor_id}"})
+    if component == "binary_sensor":
+        config.update({"payload_on": "True", "payload_off": "False"})
+    if diagnostic:
+        config["entity_category"] = "diagnostic"
+    if not enabled:
+        config["enabled_by_default"] = False
+    SENSORS[sensor_id] = config
+
+add_entity("gas_valve", "Burner", "binary_sensor", icon="mdi:fire")
+add_entity("pump", "Pump", "binary_sensor", device_class="running", icon="mdi:pump")
+add_entity("tap_switch", "Hot Water Demand", "binary_sensor", device_class="running", icon="mdi:faucet")
+add_entity("room_thermostat", "Heating Demand", "binary_sensor", device_class="heat")
+add_entity("three_way_valve", "Three-Way Valve", "binary_sensor", diagnostic=True, enabled=False)
+add_entity("opentherm", "OpenTherm", "binary_sensor", diagnostic=True, enabled=False)
+add_entity("burner_block", "Burner Block", "binary_sensor", device_class="problem", diagnostic=True, enabled=False)
+add_entity("gas_meter_total", "Gas meter (total)", device_class="gas", unit_of_measurement="m³",
+           state_class="total_increasing", icon="mdi:meter-gas", suggested_display_precision=3)
+add_entity("burner_start_count_heating", "Burner Starts (heating)", diagnostic=True,
+           state_class="total_increasing", icon="mdi:counter")
+add_entity("burner_start_count_hot_water", "Burner Starts (hot water)", diagnostic=True,
+           state_class="total_increasing", icon="mdi:counter")
+add_entity("ignition_failed", "Failed Ignitions", diagnostic=True, state_class="total_increasing", icon="mdi:fire-alert")
+add_entity("flame_lost", "Flame Losses", diagnostic=True, state_class="total_increasing", icon="mdi:fire-off")
+add_entity("reset_count", "Resets", diagnostic=True, enabled=False, state_class="total_increasing", icon="mdi:restart")
+add_entity("line_power_connected_hours", "Powered Hours", diagnostic=True, enabled=False, device_class="duration",
+           unit_of_measurement="h", state_class="total_increasing")
+add_entity("line_power_connected_count", "Power-Ups", diagnostic=True, enabled=False, state_class="total_increasing",
+           icon="mdi:power-plug")
+add_entity("status_code", "Status Code", diagnostic=True, enabled=False, icon="mdi:numeric")
+add_entity("heat_exchanger_temp", "Heat Exchanger Temperature", diagnostic=True, enabled=False,
+           device_class="temperature", unit_of_measurement="°C", state_class="measurement")
+add_entity("outside_temp", "Outside Temperature", enabled=False, device_class="temperature",
+           unit_of_measurement="°C", state_class="measurement")
+add_entity("fan_speed_setpoint", "Burner Fan Speed Setpoint", diagnostic=True, enabled=False,
+           unit_of_measurement="rpm", state_class="measurement")
 
 # Layout of the V? response: one signed byte per setting, in this order. The order comes from the
 # community reverse engineering of Intergas' IDS software and matches the iC3 parameter list for the HRE.
@@ -345,14 +385,16 @@ class MQTTHandler:
         }
 
         # Register sensors
-        for sensor_id, config in SENSORS.items():
-            config["unique_id"] = sensor_id
+        for sensor_id, entity in SENSORS.items():
+            config = {key: value for key, value in entity.items() if key != "component"}
+            config.setdefault("unique_id", sensor_id)
             config["device"] = settings_device_info if sensor_id in SETTINGS_SENSOR_IDS else device_info
             config["state_topic"] = f"{MQTT_BASE_TOPIC}/{sensor_id}/state"
             config["availability_topic"] = f"{MQTT_BASE_TOPIC}/status"
+            component = entity.get("component", "sensor")
 
             self.client.publish(
-                f"{MQTT_DISCOVERY_PREFIX}/sensor/{DEVICE_ID}/{sensor_id}/config",
+                f"{MQTT_DISCOVERY_PREFIX}/{component}/{DEVICE_ID}/{sensor_id}/config",
                 json.dumps(config),
                 retain=True
             )
@@ -522,9 +564,9 @@ def parse_status_response(s):
     else:
         fault_code = "No fault"
 
-    # Outside temp sensor may not be available
+    # Outside temp sensor may not be connected (getTemp already gives NaN for the usual "missing" values)
     if outside_temp < -50:
-        outside_temp = "N/A"
+        outside_temp = float('nan')
 
     status = describe_status(displ_code, gas_valve, fan_speed, tap_switch)
 
@@ -541,12 +583,13 @@ def parse_status_response(s):
 
     return {
         'status': status,
+        'status_code': displ_code,
         'temp_setpoint': round(temp_setpoint, 1),
         'flow_temp': round(flow_temp, 1),
         'return_temp': round(return_temp, 1),
         'hot_water_temp': round(hot_water_temp, 1),
         'heat_exchanger_temp': round(heat_exchanger_temp, 1),
-        'outside_temp': outside_temp,
+        'outside_temp': round(outside_temp, 1),
         't5': round(t5, 1),
         'fan_speed': fan_speed,
         'fan_speed_setpoint': fan_speed_setpoint,
@@ -820,6 +863,8 @@ def get_packet(mqtt_handler, port, show_readings, log_data):
                         stats = query_stats(ser)
                         if stats is not None:
                             parsed_stats_data = counter_guard.filter(stats)
+                            parsed_stats_data['gas_meter_total'] = round(
+                                parsed_stats_data['gas_meter_heating'] + parsed_stats_data['gas_meter_hot_water'], 4)
                         else:
                             logger.error("No consistent stats response received, retrying in 10 seconds")
                             last_stats_time = current_time - 50

@@ -72,5 +72,31 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.publish(flow_temp=float('nan'))['flow_temp'], 'None')
 
 
+class DiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.handler = intergas_hre.MQTTHandler(None, None)
+        self.sent = {}
+        self.handler.client = mock.Mock()
+        self.handler.client.publish.side_effect = lambda topic, payload, **kw: self.sent.__setitem__(topic, payload)
+        self.handler.setup_discovery()
+
+    def config(self, component, sensor_id):
+        import json
+        return json.loads(self.sent[f"homeassistant/{component}/intergas_boiler/{sensor_id}/config"])
+
+    def test_original_sensors_keep_their_unique_id(self):
+        self.assertEqual(self.config('sensor', 'gas_meter_heating')['unique_id'], 'gas_meter_heating')
+
+    def test_new_binary_sensor(self):
+        config = self.config('binary_sensor', 'gas_valve')
+        self.assertEqual(config['unique_id'], 'intergas_boiler_gas_valve')
+        self.assertEqual((config['payload_on'], config['payload_off']), ('True', 'False'))
+        self.assertNotIn('component', config)
+
+    def test_disabled_diagnostic(self):
+        config = self.config('sensor', 'reset_count')
+        self.assertEqual((config['entity_category'], config['enabled_by_default']), ('diagnostic', False))
+
+
 if __name__ == '__main__':
     unittest.main()
