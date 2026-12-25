@@ -6,6 +6,9 @@ import sys
 import time
 import json
 import math
+import os
+import signal
+import socket
 import paho.mqtt.client as mqtt
 from struct import *
 from logging.handlers import RotatingFileHandler
@@ -32,6 +35,9 @@ MQTT_MAX_DISCONNECTS = 15       # exit (and let systemd restart us) after this m
 MQTT_DISCONNECT_WINDOW = 1800   # ...within this many seconds
 MQTT_MAX_OFFLINE = 300          # exit (and let systemd restart us) after this many seconds without a broker connection
 SETTINGS_INTERVAL = 900         # seconds between reads of the boiler settings (V?)
+SERIAL_REOPEN_AFTER = 5         # close and reopen the serial port after this many failed status reads in a row
+SERIAL_MAX_DEAD = 600           # exit (and let systemd restart us) after this many seconds without a valid status read
+MAX_UNEXPECTED_ERRORS = 3       # exit after this many unexpected errors in a row, so a bug doesn't loop silently
 
 SENSORS = {
     "flow_temp": {
@@ -262,25 +268,35 @@ class MQTTHandler:
 
     def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         logger.info(f"Disconnected from MQTT broker: {reason_code}")
-        self.disconnect_times.append(time.time())
+        self.disconnect_times.append(time.monotonic())
         if self.disconnected_since is None:
-            self.disconnected_since = time.time()
+            self.disconnected_since = time.monotonic()
 
     def on_connect_fail(self, client, userdata):
         logger.warning("Reconnecting to MQTT broker failed, retrying")
 
     def is_flapping(self):
         """True when the MQTT connection keeps dropping (only a process restart has fixed this before)"""
-        cutoff = time.time() - MQTT_DISCONNECT_WINDOW
+        cutoff = time.monotonic() - MQTT_DISCONNECT_WINDOW
         self.disconnect_times = [t for t in self.disconnect_times if t > cutoff]
         return len(self.disconnect_times) >= MQTT_MAX_DISCONNECTS
 
     def is_stuck_offline(self):
         """True when the broker connection has been down too long (e.g. the broker hostname stopped resolving)"""
-        return self.disconnected_since is not None and time.time() - self.disconnected_since >= MQTT_MAX_OFFLINE
+        return self.disconnected_since is not None and time.monotonic() - self.disconnected_since >= MQTT_MAX_OFFLINE
 
     def publish_availability(self):
         self.client.publish(f"{MQTT_BASE_TOPIC}/status", "online" if self.available else "offline", retain=True, qos=1)
+
+    def shutdown(self):
+        """Mark the boiler offline and disconnect cleanly (the broker only sends the last will on an unclean drop)"""
+        self.available = False
+        try:
+            self.client.publish(f"{MQTT_BASE_TOPIC}/status", "offline", retain=True, qos=1).wait_for_publish(timeout=3)
+        except Exception as e:
+            logger.warning(f"Could not publish offline status on shutdown: {e}")
+        self.client.disconnect()
+        self.client.loop_stop()
 
     def set_available(self, available):
         """Mark boiler data as (un)available in HA so stale values are not shown as current"""
@@ -632,22 +648,45 @@ def query(ser, command):
     ser.write(command)
     return ser.read(32)
 
-def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
-    mqtt_handler = MQTTHandler(mqtt_user, mqtt_password)
-    mqtt_handler.connect()
-    last_stats_time = 0
-    last_settings_time = 0
+def sd_notify(message):
+    """Send a status to systemd (Type=notify / WatchdogSec) without needing the systemd Python package"""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]   # abstract socket namespace
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(message.encode())
+    except OSError as e:
+        logger.warning(f"Could not notify systemd: {e}")
+
+def check_serial_dead(last_good_read):
+    if time.monotonic() - last_good_read >= SERIAL_MAX_DEAD:
+        logger.error(f"No valid response from the boiler for {SERIAL_MAX_DEAD} seconds, exiting so systemd restarts the service")
+        sys.exit(2)
+
+def get_packet(mqtt_handler, port, show_readings, log_data):
+    last_stats_time = -math.inf
+    last_settings_time = -math.inf
     parsed_status_data = {}
     parsed_status_extra_data = {}
     parsed_stats_data = {}
     parsed_settings_data = {}
-    last_good_read = time.time()
+    last_good_read = time.monotonic()   # monotonic: the Pi has no RTC and its clock jumps when NTP syncs
+    unexpected_errors = 0
+    sd_notify("READY=1")
 
     while True:  # outer serial reconnection loop
         try:
-            with serial.Serial(port, 9600, timeout=2) as ser:
+            # write_timeout: a wedged USB adapter can otherwise block write() forever
+            # exclusive: refuse to share the port with a second instance
+            with serial.Serial(port, 9600, timeout=2, write_timeout=2, exclusive=True) as ser:
                 logger.info(f"Connected to {port}")
+                failed_reads = 0
                 while True:
+                    sd_notify("WATCHDOG=1")
                     if mqtt_handler.is_flapping():
                         logger.error("MQTT connection keeps dropping, exiting so systemd restarts the service")
                         sys.exit(1)
@@ -659,11 +698,16 @@ def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
                     data = query(ser, b'S?\r')
                     if len(data) == 32:
                         parsed_status_data = parse_status_response(data)
-                        last_good_read = time.time()
+                        last_good_read = time.monotonic()
+                        failed_reads = 0
                     else:
-                        logger.error(f"Unexpected status response received: {len(data)} bytes")
-                        if time.time() - last_good_read >= STALE_AFTER:
+                        failed_reads += 1
+                        logger.error(f"Unexpected status response received: {len(data)} bytes ({failed_reads} in a row)")
+                        if time.monotonic() - last_good_read >= STALE_AFTER:
                             mqtt_handler.set_available(False)
+                        check_serial_dead(last_good_read)
+                        if failed_reads >= SERIAL_REOPEN_AFTER:
+                            raise serial.SerialException(f"{failed_reads} failed status reads in a row")
                         time.sleep(2)
                         continue
 
@@ -675,7 +719,7 @@ def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
                         logger.error(f"Unexpected status extra response received: {len(data)} bytes")
 
                     # Retrieve runtime stats every 60 seconds
-                    current_time = time.time()
+                    current_time = time.monotonic()
                     if current_time - last_stats_time >= 60:
                         last_stats_time = current_time
                         data = query(ser, b'HN\r')
@@ -701,19 +745,28 @@ def get_packet(port, mqtt_user, mqtt_password, show_readings, log_data):
                         data_logger.debug(aggregated_data)
                     mqtt_handler.publish_data(aggregated_data)
                     mqtt_handler.set_available(True)
+                    unexpected_errors = 0
 
                     time.sleep(2)
 
         except serial.SerialException as e:
             logger.error(f"Serial connection lost: {e}")
             mqtt_handler.set_available(False)
-            time.sleep(10)
-            continue
-        except Exception as e:
-            logger.error(f"Unexpected error: {e}")
+        except Exception:
+            unexpected_errors += 1
+            logger.exception(f"Unexpected error ({unexpected_errors} in a row)")
             mqtt_handler.set_available(False)
-            time.sleep(10)
-            continue
+            if unexpected_errors >= MAX_UNEXPECTED_ERRORS:
+                logger.error("Too many unexpected errors in a row, exiting so systemd restarts the service")
+                sys.exit(3)
+        check_serial_dead(last_good_read)
+        # Keep pinging the watchdog while the port is gone; check_serial_dead() exits if it stays gone
+        for _ in range(5):
+            sd_notify("WATCHDOG=1")
+            time.sleep(2)
+
+def handle_stop_signal(signum, frame):
+    raise SystemExit(0)
 
 def make_general_logger():
     formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
@@ -766,5 +819,16 @@ if __name__ == '__main__':
     mqtt_logger = make_mqtt_logger()
     data_logger = make_data_logger()
 
-    # Only redraw the readings on an interactive terminal; under systemd stdout goes to the journal
-    get_packet(args.port, args.mqtt_user, args.mqtt_password, sys.stdout.isatty(), args.log_data)
+    signal.signal(signal.SIGTERM, handle_stop_signal)
+    signal.signal(signal.SIGHUP, handle_stop_signal)   # screen -X quit sends SIGHUP
+
+    mqtt_handler = MQTTHandler(args.mqtt_user, args.mqtt_password)
+    mqtt_handler.connect()
+    try:
+        # Only redraw the readings on an interactive terminal; under systemd stdout goes to the journal
+        get_packet(mqtt_handler, args.port, sys.stdout.isatty(), args.log_data)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sd_notify("STOPPING=1")
+        mqtt_handler.shutdown()
